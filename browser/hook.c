@@ -1,17 +1,24 @@
-/* written over curl's openssl connect code in the browser's oss.cro, see notes/browser-re.md. */
+/* written over curl's openssl connect code in the browser's oss.cro, see notes/browser-re.md.
+   SKATER is the new 3ds browser (curl 7.45), SPIDER the old 3ds one (curl 7.20) */
 typedef unsigned int u32;
 typedef int s32;
 typedef unsigned short u16;
 typedef unsigned char u8;
 
-#define SSL_OF(conn, i) ((conn) + 0x18c + (i) * 28) /* +1 state, +4 ctx, +16 connecting_state */
+#ifdef SPIDER
+#define SSL_OF(conn, i) ((conn) + 0xd0 + (i) * 20) /* +1 state, +4 ctx, +16 connecting_state */
+#define SOCK_OF(conn, i) (((s32 *)((conn) + 0xc8))[i])
+#define HOST_OF(conn) (*(const char **)((conn) + 0x7c))
+#define BROWSER_SOC ((volatile u32 *)0x3dbf7c) /* browser's soc:U session: u8 ready, u32 handle */
+#else
+#define SSL_OF(conn, i) ((conn) + 0x18c + (i) * 28)
 #define SOCK_OF(conn, i) (((s32 *)((conn) + 0x168))[i])
+#define HOST_OF(conn) (*(const char **)((conn) + 0x98))
 #define RECV_OF(conn, i) (((void **)((conn) + 0x17c))[i])
 #define SEND_OF(conn, i) (((void **)((conn) + 0x184))[i])
-#define HOST_OF(conn) (*(const char **)((conn) + 0x98))
-
-#define BROWSER_SOC ((volatile u32 *)0x3e8d18) /* browser's soc:U session: u8 ready, u32 handle */
-#define RECV_PEER_SLOT (0xdf7c0 - 0x23828)     /* oss.cro's import of wkcNetRecvPeer, from blob_start */
+#define BROWSER_SOC ((volatile u32 *)0x3e8d18)
+#define RECV_PEER_SLOT (0xdf7c0 - 0x23828) /* oss.cro's import of wkcNetRecvPeer, from blob_start */
+#endif
 
 extern char blob_start[] __attribute__((visibility("hidden")));
 
@@ -82,8 +89,12 @@ static s32 get_service(u32 srv, u32 name_lo, u32 name_hi, u32 len, u32 *out)
     return rc;
 }
 
+/* curl's socket to a soc fd. the old browser hands out real fds, the new one peer.cro slots */
 static s32 soc_fd(s32 slot)
 {
+#ifdef SPIDER
+    return slot;
+#else
     u8 *recv = (u8 *)(*(u32 *)(blob_start + RECV_PEER_SLOT) & ~1);
     u16 h1 = *(u16 *)(recv + 0xC), h2 = *(u16 *)(recv + 0xE);
     if ((h1 & 0xF800) != 0xF000 || (h2 & 0xF800) != 0xF800 || (u32)slot >= 64)
@@ -95,6 +106,7 @@ static s32 soc_fd(s32 slot)
     if (*(u16 *)get != 0x2800 || *(u16 *)(get + 0xE) != 0x4902)
         return -1;
     return (*(s32 **)(get + 0x18))[slot];
+#endif
 }
 
 static u32 str_len(const char *s)
@@ -123,7 +135,7 @@ static s32 open_tls(s32 slot, const char *host, u32 *out)
         u32 len = str_len(host) + 1;
         c[0] = 0x200C2; /* CreateContext */
         c[1] = fd;
-        c[2] = 0;
+        c[2] = 0x4; /* also check cert dates, stock only does on request */
         c[3] = len;
         c[4] = len << 4 | 0xA;
         c[5] = (u32)host;
@@ -151,7 +163,7 @@ static s32 open_tls(s32 slot, const char *host, u32 *out)
     return rc;
 }
 
-static s32 transfer(u32 sess, u32 cmd, void *buf, u32 len, s32 *res)
+static s32 transfer(u8 *conn, s32 idx, u32 cmd, void *buf, u32 len, s32 *res)
 {
     u32 *c = cmdbuf();
     c[0] = cmd << 16 | 0x82;
@@ -159,14 +171,41 @@ static s32 transfer(u32 sess, u32 cmd, void *buf, u32 len, s32 *res)
     c[2] = len;
     c[3] = len << 4 | (cmd == 0x17 ? 0xA : 0xC);
     c[4] = (u32)buf;
-    *res = ipc(sess);
+    *res = ipc(*(u32 *)(SSL_OF(conn, idx) + 4));
     return *res ? -1 : (s32)c[2];
 }
 
-static s32 hook_recv(u8 *conn, s32 idx, void *buf, u32 len, u16 *err)
+#ifdef SPIDER
+/* curl 7.20: Curl_ossl_recv(conn, idx, buf, len, bool *wouldblock), and Curl_ossl_send(conn, idx, mem, len)
+   which returns 0 when it would block */
+s32 hook_recv(u8 *conn, s32 idx, void *buf, u32 len, u8 *wouldblock)
 {
     s32 res;
-    s32 n = transfer(*(u32 *)(SSL_OF(conn, idx) + 4), 0x15, buf, len, &res);
+    s32 n = transfer(conn, idx, 0x15, buf, len, &res);
+    *wouldblock = n < 0 && (u32)res == WOULDBLOCK_RD;
+    return n < 0 && (u32)res == SSL_EOF ? 0 : n;
+}
+
+s32 hook_send(u8 *conn, s32 idx, const void *buf, u32 len)
+{
+    s32 res;
+    s32 n = transfer(conn, idx, 0x17, (void *)buf, len, &res);
+    return n < 0 && (u32)res == WOULDBLOCK_WR ? 0 : n;
+}
+
+/* replaces the browser's cert info step after a connection, which reads the openssl handle.
+   ssl:C already verified the cert, so just report that */
+s32 hook_certinfo(u8 *data, u8 *conn)
+{
+    *(u32 *)(data + 0x22c) = 0;
+    return 0;
+}
+#else
+/* curl 7.45: conn->recv/send(conn, idx, buf, len, CURLcode *err) */
+s32 hook_recv(u8 *conn, s32 idx, void *buf, u32 len, u16 *err)
+{
+    s32 res;
+    s32 n = transfer(conn, idx, 0x15, buf, len, &res);
     if (n >= 0)
         return n;
     if ((u32)res == SSL_EOF)
@@ -175,26 +214,43 @@ static s32 hook_recv(u8 *conn, s32 idx, void *buf, u32 len, u16 *err)
     return -1;
 }
 
-static s32 hook_send(u8 *conn, s32 idx, const void *buf, u32 len, u16 *err)
+s32 hook_send(u8 *conn, s32 idx, const void *buf, u32 len, u16 *err)
 {
     s32 res;
-    s32 n = transfer(*(u32 *)(SSL_OF(conn, idx) + 4), 0x17, (void *)buf, len, &res);
+    s32 n = transfer(conn, idx, 0x17, (void *)buf, len, &res);
     if (n >= 0)
         return n;
     *err = (u32)res == WOULDBLOCK_WR ? CURLE_AGAIN : CURLE_SEND_ERROR;
     return -1;
 }
+#endif
 
-/* curl calls this with a thumb bl */
+/* entry (a thumb stub on the new browser, which calls it with a thumb bl), then offsets for
+   patch_oss.py: close, recv, send, certinfo */
 __asm__(".section .text.entry, \"ax\"\n"
         ".global blob_start\n"
         ".hidden blob_start\n"
         "blob_start:\n"
+#ifdef SPIDER
+        ".arm\n"
+        "b hook_connect\n"
+        "nop\n"
+#else
         ".thumb\n"
         "bx pc\n"
         "nop\n"
         ".arm\n"
-        "b hook_connect\n");
+        "b hook_connect\n"
+#endif
+        ".word hook_close - blob_start\n"
+        ".word hook_recv - blob_start\n"
+        ".word hook_send - blob_start\n"
+#ifdef SPIDER
+        ".word hook_certinfo - blob_start\n"
+#else
+        ".word 0\n"
+#endif
+        );
 
 /* replaces ossl_connect_common(conn, sockindex, nonblocking, done) */
 s32 hook_connect(u8 *conn, s32 idx, u32 nonblocking, u8 *done)
@@ -231,8 +287,10 @@ s32 hook_connect(u8 *conn, s32 idx, u32 nonblocking, u8 *done)
 
     ssl[1] = 2;
     ssl[16] = 0;
+#ifndef SPIDER
     RECV_OF(conn, idx) = (void *)hook_recv;
     SEND_OF(conn, idx) = (void *)hook_send;
+#endif
     *done = 1;
     return 0;
 }

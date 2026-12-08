@@ -1,47 +1,72 @@
 #!/usr/bin/env python3
 # patches the browser's oss.cro so curl's tls goes through ssl:C (see notes/browser-re.md)
-# usage: patch_oss.py oss.cro.lex hook.bin hook_close_offset out.cro.lex
+# usage: patch_oss.py oss.cro[.lex] hook_skater.bin hook_spider.bin out
+# the new browser ships it lz11-compressed (oss.cro.lex), the old one plain (cro/oss.cro)
 import os, struct, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import lz11
 
-CONNECT = 0x23828  # ossl_connect_common, start of the dead region we overwrite
-REGION_END = 0x24328  # ossl_recv
-CLOSE = 0x4fe30  # Curl_ossl_close
-CONNECT_CODE = bytes.fromhex('ffb585b01c210646')
-CLOSE_CODE = bytes.fromhex('1c2270b551430025')
+# per browser: region the hook is written over (starting at ossl_connect_common), the bytes we
+# expect there, and functions that get redirected into the hook (thumb ones need a stub)
+BROWSERS = {
+    'skater': {  # new 3ds, curl 7.45
+        'region': (0x23828, 0x24328),
+        'expect': {0x23828: 'ffb585b01c210646', 0x4fe30: '1c2270b551430025'},
+        'thumb': {0x4fe30: 'close'},
+        'arm': {},
+    },
+    'spider': {  # old 3ds, curl 7.20
+        'region': (0x91920, 0x921cc),
+        'expect': {0x91920: 'ff4f2de90140a0e1', 0x1abdc: '0000a0e1011181e0',
+                   0x1ace4: 'f0402de90050a0e1', 0x1af7c: '0000a0e130402de9',
+                   0x1adbc: '0000a0e170402de9'},
+        'thumb': {},
+        'arm': {0x1abdc: 'close', 0x1ace4: 'recv', 0x1af7c: 'send', 0x1adbc: 'certinfo'},
+    },
+}
 
-src, hook_path, close_off, dst = sys.argv[1], sys.argv[2], int(sys.argv[3], 0), sys.argv[4]
-cro = bytearray(lz11.decompress(open(src, 'rb').read()))
-hook = open(hook_path, 'rb').read()
+src, hooks, dst = sys.argv[1], {'skater': sys.argv[2], 'spider': sys.argv[3]}, sys.argv[4]
+raw = open(src, 'rb').read()
+packed = raw[0] == 0x11
+cro = bytearray(lz11.decompress(raw) if packed else raw)
 u32 = lambda o: struct.unpack_from('<I', cro, o)[0]
-
 assert cro[0x80:0x84] == b'CRO0'
-if cro[CONNECT:CONNECT + 8] != CONNECT_CODE or cro[CLOSE:CLOSE + 8] != CLOSE_CODE:
-    sys.exit('unexpected code, different browser version?')
-assert len(hook) <= REGION_END - CONNECT, 'hook too big'
 
-# hook over the dead openssl connect code, rest of the region zeroed
-cro[CONNECT:REGION_END] = hook + bytes(REGION_END - CONNECT - len(hook))
+name = next((n for n, b in BROWSERS.items()
+             if all(cro[o:o + 8].hex() == h for o, h in b['expect'].items())), None)
+if not name:
+    sys.exit('unknown oss.cro, different browser version?')
+b = BROWSERS[name]
+hook = open(hooks[name], 'rb').read()
+start, end = b['region']
+assert len(hook) <= end - start, 'hook too big'
+entry = dict(zip(('close', 'recv', 'send', 'certinfo'), struct.unpack_from('<4I', hook, 8)))
 
-# Curl_ossl_close: thumb "bx pc; nop" then an arm branch to hook_close
-target = CONNECT + close_off
-branch = 0xEA000000 | ((target - (CLOSE + 4 + 8)) >> 2 & 0xFFFFFF)
-cro[CLOSE:CLOSE + 8] = struct.pack('<HHI', 0x4778, 0x46C0, branch)
+cro[start:end] = hook + bytes(end - start - len(hook))
+patched = [(start, end)]
+
+def arm_b(at, to):
+    return struct.pack('<I', 0xEA000000 | ((to - (at + 8)) >> 2 & 0xFFFFFF))
+
+for at, fn in b['thumb'].items():  # "bx pc; nop" then an arm branch
+    cro[at:at + 8] = struct.pack('<HH', 0x4778, 0x46C0) + arm_b(at + 4, start + entry[fn])
+    patched.append((at, at + 8))
+for at, fn in b['arm'].items():
+    cro[at:at + 4] = arm_b(at, start + entry[fn])
+    patched.append((at, at + 4))
 
 # ro must not relocate anything inside the patched code
 segs = [struct.unpack_from('<3I', cro, u32(0xC8) + 12 * i) for i in range(u32(0xCC))]
-patched = [(CONNECT, REGION_END), (CLOSE, CLOSE + 8)]
 dropped = 0
 for table, num in ((0x128, 0x12C), (0xF8, 0xFC)):
     for i in range(u32(num)):
         e = u32(table) + 12 * i
         so = u32(e)
         off = segs[so & 15][0] + (so >> 4)
-        if any(a <= off < b for a, b in patched):
+        if any(a <= off < z for a, z in patched):
             cro[e + 4] = 0  # R_ARM_NONE
             dropped += 1
 
-open(dst, 'wb').write(lz11.compress(bytes(cro)))
-print('hook %d bytes, %d relocations dropped, wrote %s' % (len(hook), dropped, dst))
+open(dst, 'wb').write(lz11.compress(bytes(cro)) if packed else cro)
+print('%s: hook %d bytes, %d relocations dropped, wrote %s' % (name, len(hook), dropped, dst))

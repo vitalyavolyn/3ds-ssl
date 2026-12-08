@@ -4,7 +4,7 @@ build/
 *.smdh
 *.cxi
 *.bin
-browser/oss.cro.lex
+browser/oss.cro*
 tools/bin/
 .cmake/
 

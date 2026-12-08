@@ -48,3 +48,26 @@ curl's socket numbers aren't SOC sockets either. curl goes through `wkcNetSocket
 table at runtime: `oss.cro` holds `wkcNetRecvPeer`'s address at 0xdf7c0, the first `bl` in that function
 goes to the slot lookup, and the lookup's literal pool has the table address. Each step checks the
 instructions it expects.
+
+## the old 3ds browser
+
+The Old 3DS browser (spider) has the same setup with an older curl (7.20) and ARM code instead of
+Thumb. Its `oss.cro` isn't compressed and lives at `romfs/cro/oss.cro`. Offsets in that file:
+
+| offset | function |
+|---|---|
+| 0x91920 | ossl_connect_common, with steps 2 and 3 inlined up to 0x921cc |
+| 0x1abdc | Curl_ossl_close |
+| 0x1ace4 | Curl_ossl_recv(conn, idx, buf, len, bool *wouldblock) |
+| 0x1af7c | Curl_ossl_send(conn, idx, mem, len), returns 0 when it would block |
+| 0x1adbc | the browser's cert info step, reads the OpenSSL handle after the first data |
+
+Some of these have a `nop` and an index multiply in front of the `push`, which is the real entry.
+
+curl 7.20 has no recv/send function pointers, so the patch branches those functions into the hook
+directly. The cert info step crashed on the missing OpenSSL handle, so it's replaced with one that just
+reports the cert as verified, which it was, by the sysmodule.
+
+`struct connectdata`: hostname at 0x7c, sockets at 0xc8, TLS state at 0xd0 (20 bytes each, same fields).
+The browser's `soc:U` session is at 0x3dbf7c in code.bin. Peer lives in code.bin here and passes fds
+straight through, so curl's sockets are real SOC fds.
