@@ -1,0 +1,18 @@
+build/
+*.3dsx
+*.elf
+*.smdh
+*.cxi
+*.bin
+browser/oss.cro.lex
+tools/bin/
+.cmake/
+
+# nintendo's code and console dumps
+re/
+
+third_party/*
+!third_party/mbedtls
+!third_party/project_ctr
+__pycache__/
+ca/ca_bundle.c

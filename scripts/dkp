@@ -1,0 +1,12 @@
+#!/bin/sh
+# run a command in a devkitarm container: scripts/dkp ...
+# scripts/dkp --stop removes it
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+NAME=3ds-ssl-dkp
+if [ "$1" = "--stop" ]; then exec podman rm -f "$NAME"; fi
+if [ "$(podman inspect -f '{{.State.Running}}' "$NAME" 2>/dev/null)" != "true" ]; then
+  podman rm -f "$NAME" >/dev/null 2>&1
+  podman run -d --name "$NAME" --userns=keep-id -v "$REPO":/src:Z -w /src \
+    docker.io/devkitpro/devkitarm:latest sleep infinity >/dev/null || exit 1
+fi
+exec podman exec -i -w "/src/${DKP_CWD:-}" "$NAME" "$@"
